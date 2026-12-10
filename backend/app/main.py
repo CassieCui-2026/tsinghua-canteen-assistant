@@ -441,7 +441,17 @@ def create_plan(payload: dict, request: Request):
             ).fetchone()
             if current:
                 return plan_payload(conn, current["plan_id"], user["id"])
-        return generate_plan(conn, user["id"], day, meal, regenerate, with_reason=False)
+        order = saved_order(conn, user["id"], day, meal) if regenerate and not payload.get("use_profile") else None
+        return generate_plan(conn, user["id"], day, meal, regenerate, with_reason=False, order=order)
+
+
+def saved_order(conn, uid, day, meal):
+    row = conn.execute(
+        """SELECT p.order_json FROM current_plans cp JOIN plans p ON p.id=cp.plan_id
+           WHERE cp.user_id=? AND cp.day=? AND cp.meal=?""",
+        (uid, day, meal),
+    ).fetchone()
+    return json.loads(row["order_json"]) if row and row["order_json"] else None
 
 
 @app.post("/api/plans/{plan_id}/explain")
@@ -473,7 +483,8 @@ def plan_payload(conn, plan_id: int, user_id: int) -> dict:
         "floor": plan["floor"],
         "reason": plan["reason"],
         "note": plan["note"],
-        "alternate_canteen": alternate_canteen(conn, plan["canteen"], plan["meal"]) if plan["canteen"] else None,
+        "alternate_canteen": alternate_canteen(conn, plan["canteen"], plan["meal"]) if plan["canteen"] and not plan["order_json"] else None,
+        "has_order": bool(plan["order_json"]),
         "items": items,
         "reason_pending": not plan["reason"],
     }
@@ -557,7 +568,8 @@ def exclude_dish(payload: dict, request: Request):
                 "INSERT OR REPLACE INTO exclusions(user_id, day, meal, dish_id, reason) VALUES (?, ?, ?, ?, ?)",
                 (user["id"], day, meal, dish_id, reason),
             )
-        return generate_plan(conn, user["id"], day, meal, True, with_reason=False)
+        order = saved_order(conn, user["id"], day, meal)
+        return generate_plan(conn, user["id"], day, meal, True, with_reason=False, order=order)
 
 
 @app.post("/api/logs")

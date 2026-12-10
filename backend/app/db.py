@@ -129,6 +129,7 @@ CREATE TABLE IF NOT EXISTS plans (
   vegetable_id TEXT,
   note TEXT,
   reason TEXT,
+  order_json TEXT,
   created_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS cleared_meals (
@@ -181,6 +182,8 @@ def session():
 def init_db() -> None:
     with session() as conn:
         conn.executescript(SCHEMA)
+        if "order_json" not in {r["name"] for r in conn.execute("PRAGMA table_info(plans)")}:
+            conn.execute("ALTER TABLE plans ADD COLUMN order_json TEXT")
         if "is_extra" not in {r["name"] for r in conn.execute("PRAGMA table_info(meal_items)")}:
             conn.execute("ALTER TABLE meal_items ADD COLUMN is_extra INTEGER DEFAULT 0")
         conn.execute("DELETE FROM meal_items WHERE log_id NOT IN (SELECT id FROM meal_logs)")

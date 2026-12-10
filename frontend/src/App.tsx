@@ -27,6 +27,7 @@ type Plan = {
   alternate_canteen?: string | null;
   items: Dish[];
   reason_pending?: boolean;
+  has_order?: boolean;
 };
 
 type PlanList = { plans: Plan[]; current_id: number | null; cleared: boolean };
@@ -133,6 +134,7 @@ export function App() {
   const [explaining, setExplaining] = useState(false);
   const [plans, setPlans] = useState<Plan[]>([]);
   const [orderText, setOrderText] = useState("");
+  const [changingPlan, setChangingPlan] = useState(false);
   const [labelValues, setLabelValues] = useState(["", "", "", ""]);
   const [outside, setOutside] = useState(false);
   const [memo, setMemo] = useState("");
@@ -193,6 +195,27 @@ export function App() {
     setPlan(next);
     setPlans(current ? data.plans : next.id ? [next] : []);
 
+  }
+
+  async function replaceMeal(path: string, payload: object) {
+    const version = requestVersion.current;
+    setChangingPlan(true);
+    setError("");
+    try {
+      const next = await api<Plan>(path, { method: "POST", body: JSON.stringify({meal, ...payload}) });
+      if (version !== requestVersion.current) return;
+      if (!next.ok) {
+        setError(next.message || "暂无符合条件的搭配");
+        return;
+      }
+      setPlan(next);
+      setPlans(current => [next, ...current]);
+      setSummaries(current => ({...current, [meal]: {canteen: next.canteen || "", names: next.items.map(item => item.name)}}));
+    } catch (err) {
+      if (version === requestVersion.current) setError(err instanceof Error ? err.message : "暂时无法更换搭配");
+    } finally {
+      setChangingPlan(false);
+    }
   }
 
   useEffect(() => {
@@ -392,8 +415,8 @@ export function App() {
               setSummaries(s => ({ ...s, [target]: {canteen: next.canteen || "", names: next.items.map(i => i.name)} }));
             } catch (err) { setError(err instanceof Error ? err.message : "点餐失败"); }
           }}>
-            <label className="field">一句话点餐<input value={orderText} onChange={e => setOrderText(e.target.value)} placeholder="午餐 15 元以内，想吃清淡点" maxLength={300} /></label>
-            <button className="btn small" disabled={!orderText.trim()}>按这句话搭配</button>
+            <label className="field">一句话点餐<input value={orderText} onChange={e => setOrderText(e.target.value)} placeholder="想吃川菜，预算 30 元" maxLength={300} /></label>
+            <button className="btn small" disabled={!orderText.trim() || changingPlan}>按这句话搭配</button>
           </form>
           <section className="card hero">
             <div className="card-kicker">{mealLabel(meal)} · {plan?.canteen} {plan?.floor}</div>
@@ -410,8 +433,8 @@ export function App() {
                 <div className="muted">估算 {item.price_min}–{item.price_max} 元 · {roundRange(item.kcal_min, item.kcal_max, " 千卡")}</div>
                 {item.warning && <div className="warn">{item.warning}</div>}
                 <div className="row">
-                  <button className="btn secondary small" onClick={() => api<Plan>("/api/exclusions", { method: "POST", body: JSON.stringify({ dish_id: item.id, meal, reason: "sold_out", defer_reason: true }) }).then(async (next) => { setPlan(next); })}>卖完了</button>
-                  <button className="btn secondary small" onClick={() => api<Plan>("/api/exclusions", { method: "POST", body: JSON.stringify({ dish_id: item.id, meal, reason: "dislike", defer_reason: true }) }).then(async (next) => { setPlan(next); })}>不爱吃</button>
+                  <button className="btn secondary small" disabled={changingPlan} onClick={() => replaceMeal("/api/exclusions", {dish_id: item.id, reason: "sold_out"})}>卖完了</button>
+                  <button className="btn secondary small" disabled={changingPlan} onClick={() => replaceMeal("/api/exclusions", {dish_id: item.id, reason: "dislike"})}>不爱吃</button>
                 </div>
               </div>
             ))}
@@ -443,7 +466,8 @@ export function App() {
               </div>
             )}
             <div className="row">
-              <button className="btn" onClick={() => api<Plan>("/api/plans/generate", { method: "POST", body: JSON.stringify({ meal, regenerate: true, defer_reason: true }) }).then(async (next) => { setPlan(next); if (next.id) setPlans((current) => [next, ...current]); })}>换一份</button>
+              <button className="btn" disabled={changingPlan} onClick={() => replaceMeal("/api/plans/generate", {regenerate: true})}>换一份</button>
+              {plan?.has_order && <button className="btn secondary" disabled={changingPlan} onClick={() => replaceMeal("/api/plans/generate", {regenerate: true, use_profile: true})}>按档案重新搭配</button>}
               <button className="btn secondary" onClick={pickFavorite}>吃个喜欢的</button>
               <button className="btn secondary" disabled={saving || !plan?.items.length || plan.meal !== meal} onClick={() => startLog(false)}>就吃这个</button>
               <button className="btn secondary" onClick={() => startLog(true)}>不吃食堂</button>

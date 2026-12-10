@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import itertools
+import json
 import random
+import re
+from collections import Counter
 from datetime import datetime, timedelta, timezone
 
 from .nutrition import RECIPES
-from .diet import describe, rows_between, recorded_food
+from .diet import cuisine_basis, describe, recorded_food, rows_between
 from .catalog import AREAS
 from .llm import explain_plate, template_reason
 
@@ -197,22 +200,30 @@ def logged_items(conn, user_id: int, day: str, meal: str):
     ).fetchall()
 
 
-def shown_keys(conn, user_id: int, day: str, meal: str) -> set[tuple[str, str, str]]:
-    rows = conn.execute(
-        "SELECT staple_id, protein_id, vegetable_id FROM plans WHERE user_id=? AND day=? AND meal=?",
+def plan_history(conn, user_id: int, day: str, meal: str):
+    return conn.execute(
+        """SELECT p.staple_id, p.protein_id, p.vegetable_id, s.name AS staple_name, m.name AS main_name
+           FROM plans p LEFT JOIN dishes s ON s.id=p.staple_id
+           LEFT JOIN dishes m ON m.id=COALESCE(p.protein_id,p.vegetable_id,p.staple_id)
+           LEFT JOIN current_plans cp ON cp.plan_id=p.id AND cp.user_id=p.user_id
+             AND cp.day=p.day AND cp.meal=p.meal
+           WHERE p.user_id=? AND p.day=? AND p.meal=?
+           ORDER BY cp.plan_id IS NOT NULL DESC, p.id DESC""",
         (user_id, day, meal),
     ).fetchall()
-    return {(row["staple_id"], row["protein_id"], row["vegetable_id"]) for row in rows if row["staple_id"]}
+
+
+def main_name(name):
+    return re.sub(r"\s*[（(][大小](?:份)?[）)]\s*$", "", name).strip()
 
 
 def pick_combo(combos, shown: set, regenerate: bool, first_lunch: tuple | None, score):
     by_key = {combo_key(s, p, v): (s, p, v, total) for s, p, v, total in combos}
     if not regenerate and first_lunch and first_lunch in by_key and first_lunch not in shown:
         return by_key[first_lunch]
-    pool = [item for key, item in by_key.items() if key not in shown]
-    if not pool:
+    if not by_key:
         return None
-    scored = [(score(c), c) for c in pool]
+    scored = [(score(c, key not in shown), c) for key, c in by_key.items()]
     best = max(s for s, _ in scored)
     return random.choice([c for s, c in scored if s == best])
 
@@ -252,7 +263,11 @@ def generate_plan(conn, user_id: int, day: str, meal: str, regenerate: bool, wit
     profile = conn.execute("SELECT * FROM profiles WHERE user_id=?", (user_id,)).fetchone()
     allergens = split_keywords(profile["allergens_text"] if profile else "")
     avoids = split_keywords(profile["avoid_text"] if profile else "")
-    disliked = {row["dish_id"] for row in conn.execute("SELECT dish_id FROM dislikes WHERE user_id=?", (user_id,))}
+    disliked = {row["id"] for row in conn.execute(
+        """SELECT d.id FROM dishes d WHERE d.name IN (
+             SELECT original.name FROM dislikes x JOIN dishes original ON original.id=x.dish_id WHERE x.user_id=?
+           )""", (user_id,)
+    )}
     excluded = {
         row["dish_id"]
         for row in conn.execute(
@@ -297,7 +312,19 @@ def generate_plan(conn, user_id: int, day: str, meal: str, regenerate: bool, wit
         if not combos:
             return {"ok": False, "meal": meal, "canteen": canteen, "items": [],
                     "message": "这家食堂暂无符合本餐预算和偏好的收藏搭配。可以在记餐时或在「我的食堂记录」里给喜欢的菜点心。"}
-    shown = shown_keys(conn, user_id, day, meal)
+    cuisine = order.get("cuisine")
+    if cuisine:
+        combos = [combo for combo in combos if combo[1] and cuisine_basis(combo[1], cuisine)]
+    prior_plans = plan_history(conn, user_id, day, meal)
+    shown = {(row["staple_id"], row["protein_id"], row["vegetable_id"]) for row in prior_plans}
+    name_col = "staple_name" if meal == "breakfast" else "main_name"
+    past_mains = Counter(main_name(row[name_col]) for row in prior_plans if row[name_col])
+    recent_main = next((main_name(row[name_col]) for row in prior_plans if row[name_col]), "")
+
+    def combo_main(combo):
+        staple, protein, veg, _ = combo
+        dish = staple if meal == "breakfast" else (protein or veg or staple)
+        return main_name(dish["name"])
     confirmed = [
         dish
         for dish in dishes
@@ -330,7 +357,7 @@ def generate_plan(conn, user_id: int, day: str, meal: str, regenerate: bool, wit
     training = bool(profile and str(datetime.fromisoformat(day).weekday()) in (profile["training_days"] or "").split(","))
     previous_veg = {r["name"] for r in history if r["plate_role"] == "蔬菜"}
     snacks = sum(1 for r in history if r["is_extra"])
-    def score(combo):
+    def score(combo, unseen):
         staple, protein, veg, _ = combo
         names = "".join(d["name"] for d in combo[:3] if d)
         rank = 0
@@ -347,29 +374,41 @@ def generate_plan(conn, user_id: int, day: str, meal: str, regenerate: bool, wit
             rank += 3 * any(w in veg["name"] for w in ("青菜","西兰花","白菜","油菜","菠菜","生菜","菜心"))
         if history and (portions.get("主食", 0) >= 1 or snack_carbs >= 20):
             rank += 2 * (staple["name"] in ("米饭", "杂粮饭", "玉米", "馒头"))
-        return rank
+        explicit_cuisine = bool(cuisine and protein and cuisine_basis(protein, cuisine).startswith("菜名"))
+        if cuisine and staple["name"] in ("米饭", "杂粮饭"):
+            rank += 3
+        if order or regenerate:
+            name = combo_main(combo)
+            return (name != recent_main, -past_mains[name], explicit_cuisine, unseen, rank)
+        return (unseen, rank)
     if combos:
         use_first = first if meal == "lunch" and not (regenerate or history or training or goal or order) else None
         chosen = pick_combo(combos, shown, regenerate, use_first, score)
-        if chosen is None and shown:
-            exhausted = True
-            chosen = pick_combo(combos, set(), True, None, score)
+        exhausted = bool(chosen and combo_key(*chosen[:3]) in shown)
     if not chosen:
-        alt = alternate_canteen(conn, canteen, meal)
+        alt = None if cuisine else alternate_canteen(conn, canteen, meal)
         return {
             "ok": False,
             "canteen": canteen,
             "floor": floor,
             "meal": meal,
-            "message": "当前食堂的菜单中没有符合预算和偏好的早餐，请查看窗口供应。" if meal == "breakfast" else "按当前预算和饮食偏好，这家食堂本餐开放的楼层里暂未找到同层的主食、蛋白质和蔬菜搭配。",
+            "message": (f"{canteen}的本餐菜单中，暂未找到符合预算与忌口的{cuisine}搭配。可以试试指定其他食堂。"
+                        if cuisine else "当前食堂的菜单中没有符合预算和偏好的早餐，请查看窗口供应。"
+                        if meal == "breakfast" else "按当前预算和饮食偏好，这家食堂本餐开放的楼层里暂未找到同层的主食、蛋白质和蔬菜搭配。"),
             "alternate_canteen": alt,
             "items": [],
         }
     staple, protein, vegetable, _total = chosen
-    notes = ["这一层合规则的组合已经出完，已从头再抽。"] if exhausted else []
+    notes = ["这份搭配之前出现过。"] if exhausted else []
     if order:
         terms = [canteen, f"预算上限 {budget:g} 元" if budget is not None else "", "少油少辣优先（按菜名筛选）" if order.get("light") else "", *("避开"+w for w in order.get("avoid", []))]
+        if cuisine:
+            terms.insert(1, cuisine)
         notes.append("本次条件：" + "、".join(filter(None, terms)) + "。")
+        if cuisine:
+            notes.append(f"主菜依据{cuisine_basis(protein, cuisine)}匹配{cuisine}。")
+        if past_mains and len({combo_main(combo) for combo in combos}) == 1:
+            notes.append("当前条件下只有一道符合条件的主菜，换一份会调整搭配。")
         if meal != "breakfast" and not protein:
             notes.append("按菜价上限无法配齐三类；这份预算内备选只有主食和蔬菜。")
     if protein and (training or goal == "增肌"):
@@ -413,7 +452,7 @@ def generate_plan(conn, user_id: int, day: str, meal: str, regenerate: bool, wit
     if with_reason:
         reason = explain_plate(facts) or template_reason(facts["items"], facts["goal"])
     cursor = conn.execute(
-        "INSERT INTO plans(user_id, day, meal, canteen, floor, staple_id, protein_id, vegetable_id, note, reason, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO plans(user_id, day, meal, canteen, floor, staple_id, protein_id, vegetable_id, note, reason, created_at, order_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (
             user_id,
             day,
@@ -426,6 +465,7 @@ def generate_plan(conn, user_id: int, day: str, meal: str, regenerate: bool, wit
             note,
             reason,
             now_iso(),
+            json.dumps(order, ensure_ascii=False) if order else None,
         ),
     )
     plan_id = cursor.lastrowid
@@ -433,7 +473,7 @@ def generate_plan(conn, user_id: int, day: str, meal: str, regenerate: bool, wit
         "INSERT INTO current_plans(user_id, day, meal, plan_id) VALUES (?, ?, ?, ?) ON CONFLICT(user_id, day, meal) DO UPDATE SET plan_id=excluded.plan_id",
         (user_id, day, meal, plan_id),
     )
-    alt = alternate_canteen(conn, canteen, meal)
+    alt = None if order else alternate_canteen(conn, canteen, meal)
     return {
         "ok": True,
         "id": plan_id,
@@ -443,6 +483,7 @@ def generate_plan(conn, user_id: int, day: str, meal: str, regenerate: bool, wit
         "reason": reason,
         "note": note,
         "alternate_canteen": alt,
+        "has_order": bool(order),
         "items": [serialize_dish(item, allergens) for item in items],
         "exhausted": exhausted,
         "reason_pending": not reason,

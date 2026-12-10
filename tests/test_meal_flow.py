@@ -6,7 +6,7 @@ from unittest.mock import patch
 
 from fastapi import Response
 from app import db, main
-from app.diet import parse_order, text_estimate, valid_ranges
+from app.diet import cuisine_basis, parse_order, text_estimate, valid_ranges
 
 
 class MealFlow(unittest.TestCase):
@@ -48,3 +48,41 @@ class MealFlow(unittest.TestCase):
         self.assertIsNone(text_estimate("看不清食材")[0])
         self.assertFalse(valid_ranges([10,5]*4))
         self.assertEqual(text_estimate("外卖 [估算 200 300 10 15 5 7 20 40]")[0],[200,300,10,15,5,7,20,40])
+        self.assertEqual(parse_order("想吃川菜，预算３０元", "lunch", [])[1]["cuisine"], "川菜")
+        self.assertFalse(cuisine_basis({"name": "湘味蒸腊鸡", "category": "四川风味"}, "川菜"))
+
+    def test_cuisine_rerolls_keep_constraints_and_change_main(self):
+        seed = Path(__file__).resolve().parents[1] / "data"
+        source = seed / "menu-seed.db"
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "app.db"
+            shutil.copy(source if source.exists() else seed / "app.db", target)
+            with patch.object(db, "DB_PATH", target):
+                main.startup()
+                main.register({"display_name": "cuisine-test", "password": "test-pass"}, Response())
+                with db.session() as conn:
+                    uid = conn.execute("SELECT max(id) FROM users").fetchone()[0]
+                    conn.execute(
+                        "UPDATE profiles SET goal='增肌',training_days='0,1,2,3,4,5,6' WHERE user_id=?",
+                        (uid,),
+                    )
+                with patch.object(main, "user_from_request", return_value={"id": uid}):
+                    payload = {"meal": "lunch", "day": "2026-12-11"}
+                    plan = main.create_plan({**payload, "query": "想吃川菜，预算30元"}, None)
+                    mains = []
+                    for i in range(7):
+                        self.assertTrue(plan["ok"], plan)
+                        self.assertIn("川菜", plan["note"])
+                        self.assertIn("预算上限 30 元", plan["note"])
+                        self.assertLessEqual(sum(d["price_max"] for d in plan["items"]), 30)
+                        protein = next(d for d in plan["items"] if d["role"] == "蛋白质")
+                        mains.append(protein["name"])
+                        if i < 6:
+                            plan = main.create_plan({**payload, "regenerate": True}, None)
+                    self.assertEqual(len(set(mains)), 7, mains)
+                    retry = main.exclude_dish({**payload, "dish_id": protein["id"], "reason": "dislike"}, None)
+                    self.assertIn("川菜", retry["note"])
+                    self.assertNotIn(protein["name"], {d["name"] for d in retry["items"]})
+                    miss = main.create_plan({**payload, "query": "想吃川菜，预算1元"}, None)
+                    self.assertFalse(miss["ok"])
+                    self.assertIn("川菜", miss["message"])

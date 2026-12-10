@@ -1,10 +1,12 @@
 # 饭有谱 · 清华园饮食助手
 
-面向在清华园就餐的同学。饭前按食堂、预算和忌口挑一餐，饭后用照片或文字记下实际吃的内容，再看下一餐的搭配如何变化。支持食堂、外卖和家常菜。课程项目，当前应用版本为 v0.4.0。
+面向在清华园就餐的同学。饭前按食堂、预算和忌口挑一餐，饭后用照片或文字记下实际吃的内容，再看下一餐的搭配如何变化。支持食堂、外卖和家常菜。课程项目，当前应用版本为 v0.4.1。
 
-**[下载 Windows 64 位便携版](https://github.com/CassieCui-2026/tsinghua-canteen-assistant/releases/download/v0.4.0/Canteen-Windows-x64-v0.4.0.zip)** · [发布记录](https://github.com/CassieCui-2026/tsinghua-canteen-assistant/releases) · [产品说明与课程演示](docs/产品说明.md)
+**[下载 Windows 64 位便携版](https://github.com/CassieCui-2026/tsinghua-canteen-assistant/releases/download/v0.4.1/Canteen-Windows-x64-v0.4.1.zip)** · [发布记录](https://github.com/CassieCui-2026/tsinghua-canteen-assistant/releases) · [产品说明与课程演示](docs/产品说明.md)
 
 ## 一句话点餐、营养反馈与两周回顾
+
+点餐支持川菜、湘菜和粤菜。输入“想吃川菜，预算30元”，会列出主菜的菜单分类或菜名依据。点「换一份」会保留当前预算、食堂、菜系和忌口，并优先尝试较少出现的主菜。点「按档案重新搭配」即可回到档案偏好。找不到符合条件的搭配时会提示。
 
 在「今天」输入“紫荆园午餐 15 元以内，想吃清淡点”。离线解析常用的餐次、食堂、金额、清淡偏好和不吃的食材。本次金额与个人预算取更低值，配不齐三类时可显示标有缺项的预算内备选。
 
