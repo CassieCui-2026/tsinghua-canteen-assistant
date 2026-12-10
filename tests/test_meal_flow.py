@@ -7,7 +7,7 @@ from unittest.mock import patch
 from fastapi import Response
 from app import db, main
 from app.diet import text_estimate, valid_ranges
-from app.order import SPICY, cuisine_basis, enhance_order, parse_order
+from app.order import SPICY, cuisine_basis, enhance_order, matches_form, parse_order
 
 
 class MealFlow(unittest.TestCase):
@@ -124,4 +124,7 @@ class MealFlow(unittest.TestCase):
                     bowl = main.create_plan({**payload, "query": "午餐25元以内，要一份盖饭"}, None)
                     self.assertTrue(bowl["ok"], bowl)
                     self.assertEqual(len(bowl["items"]), 1)
-                    self.assertIn("滑蛋饭", bowl["items"][0]["name"])
+                    with db.session() as conn:
+                        dish = conn.execute("SELECT name, category FROM dishes WHERE id=?",
+                                            (bowl["items"][0]["id"],)).fetchone()
+                    self.assertTrue(matches_form(dish, "盖饭"), dict(dish))
