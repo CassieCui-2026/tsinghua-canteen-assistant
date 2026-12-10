@@ -181,9 +181,13 @@ def session():
 def init_db() -> None:
     with session() as conn:
         conn.executescript(SCHEMA)
+        if "is_extra" not in {r["name"] for r in conn.execute("PRAGMA table_info(meal_items)")}:
+            conn.execute("ALTER TABLE meal_items ADD COLUMN is_extra INTEGER DEFAULT 0")
         conn.execute("DELETE FROM meal_items WHERE log_id NOT IN (SELECT id FROM meal_logs)")
         conn.execute("DELETE FROM photos WHERE item_id NOT IN (SELECT id FROM meal_items)")
         profile_columns = {row["name"] for row in conn.execute("PRAGMA table_info(profiles)")}
+        if "training_days" not in profile_columns:
+            conn.execute("ALTER TABLE profiles ADD COLUMN training_days TEXT DEFAULT ''")
         for meal in ("breakfast", "lunch", "dinner"):
             column = f"canteen_{meal}"
             if column not in profile_columns:

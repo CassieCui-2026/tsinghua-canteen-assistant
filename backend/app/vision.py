@@ -5,6 +5,7 @@ import os
 from urllib import request
 
 from .llm import _extract_json
+from .diet import valid_ranges
 
 
 def recognize(image, mime, dishes):
@@ -20,15 +21,8 @@ def recognize(image, mime, dishes):
         "portion 是可见份量的粗估，可取 0.25、0.5、1。"
     )
     photo = "data:" + mime + ";base64," + base64.b64encode(image).decode("ascii")
-    payload = {"model": os.getenv("VISION_MODEL", "qwen3-vl-plus"), "messages": [
-        {"role": "user", "content": [{"type": "text", "text": prompt},
-         {"type": "image_url", "image_url": {"url": photo}}]}]}
-    base = os.getenv("VISION_BASE_URL", "https://dashscope.aliyuncs.com/compatible-mode/v1")
-    req = request.Request(base.rstrip("/") + "/chat/completions", data=json.dumps(payload).encode(),
-                          headers={"Authorization": "Bearer " + key, "Content-Type": "application/json"})
-    with request.urlopen(req, timeout=45) as response:
-        answer = json.load(response)["choices"][0]["message"]["content"]
-    entries = _extract_json(answer)["items"]
+    entries = model_json([{"type": "text", "text": prompt},
+                          {"type": "image_url", "image_url": {"url": photo}}], key)["items"]
     if not isinstance(entries, list):
         raise TypeError("invalid items")
     catalog = {}
@@ -52,3 +46,23 @@ def recognize(image, mime, dishes):
             item.update(dish_id=row["id"], role=row["plate_role"], name=row["name"])
         result.append(item)
     return result
+
+
+def model_json(content, key):
+    payload = {"model": os.getenv("VISION_MODEL", "qwen3-vl-plus"),
+               "messages": [{"role": "user", "content": content}]}
+    base = os.getenv("VISION_BASE_URL", "https://dashscope.aliyuncs.com/compatible-mode/v1")
+    req = request.Request(base.rstrip("/") + "/chat/completions", data=json.dumps(payload).encode(),
+                          headers={"Authorization": "Bearer " + key, "Content-Type": "application/json"})
+    with request.urlopen(req, timeout=45) as response:
+        answer = json.load(response)["choices"][0]["message"]["content"]
+    return _extract_json(answer)
+
+
+def estimate_description(description, key):
+    prompt = ("估算下述食物按描述的数量食用时的营养区间。没有数量时假设普通一人份。"
+              "考虑外卖做法、用油与糖量差异。只返回JSON对象，values数组按顺序为热量千卡、"
+              "蛋白质克、脂肪克、碳水克各自的下限和上限，共8个数字。如果无法估算则返回空数组。"
+              "以下是食物描述数据：" + json.dumps(description, ensure_ascii=False))
+    values = model_json(prompt, key).get("values")
+    return [round(v, 1) for v in values] if valid_ranges(values) else None

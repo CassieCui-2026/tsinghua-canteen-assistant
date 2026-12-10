@@ -5,6 +5,7 @@ import random
 from datetime import datetime, timedelta, timezone
 
 from .nutrition import RECIPES
+from .diet import describe, rows_between, recorded_food
 from .catalog import AREAS
 from .llm import explain_plate, template_reason
 
@@ -186,7 +187,9 @@ def logged_items(conn, user_id: int, day: str, meal: str):
         return []
     return conn.execute(
         """
-        SELECT meal_items.*, dishes.name, dishes.plate_role, dishes.protein_kind, dishes.canteen, dishes.kcal_min, dishes.kcal_max
+        SELECT meal_items.*, dishes.name, dishes.plate_role, dishes.protein_kind, dishes.canteen, dishes.kcal_min, dishes.kcal_max,
+               dishes.protein_g_min,dishes.protein_g_max,dishes.fat_g_min,dishes.fat_g_max,
+               dishes.cho_g_min,dishes.cho_g_max,dishes.nutrition_note
         FROM meal_items LEFT JOIN dishes ON dishes.id = meal_items.dish_id
         WHERE meal_items.log_id=? ORDER BY meal_items.id
         """,
@@ -202,18 +205,16 @@ def shown_keys(conn, user_id: int, day: str, meal: str) -> set[tuple[str, str, s
     return {(row["staple_id"], row["protein_id"], row["vegetable_id"]) for row in rows if row["staple_id"]}
 
 
-def pick_combo(combos, shown: set, regenerate: bool, first_lunch: tuple | None, dinner_mode: set | None):
+def pick_combo(combos, shown: set, regenerate: bool, first_lunch: tuple | None, score):
     by_key = {combo_key(s, p, v): (s, p, v, total) for s, p, v, total in combos}
     if not regenerate and first_lunch and first_lunch in by_key and first_lunch not in shown:
         return by_key[first_lunch]
     pool = [item for key, item in by_key.items() if key not in shown]
     if not pool:
         return None
-    if dinner_mode:
-        varied = [combo for combo in pool if combo[1] and combo[1]["protein_kind"]
-                  and combo[1]["protein_kind"] not in dinner_mode]
-        pool = varied or pool
-    return random.choice(pool)
+    scored = [(score(c), c) for c in pool]
+    best = max(s for s, _ in scored)
+    return random.choice([c for s, c in scored if s == best])
 
 
 def serialize_dish(dish, allergens: list[str]) -> dict:
@@ -247,7 +248,7 @@ def meal_canteen(profile, meal: str) -> str:
     return "紫荆园"
 
 
-def generate_plan(conn, user_id: int, day: str, meal: str, regenerate: bool, with_reason: bool = True, favorites_only: bool = False) -> dict:
+def generate_plan(conn, user_id: int, day: str, meal: str, regenerate: bool, with_reason: bool = True, favorites_only: bool = False, order=None) -> dict:
     profile = conn.execute("SELECT * FROM profiles WHERE user_id=?", (user_id,)).fetchone()
     allergens = split_keywords(profile["allergens_text"] if profile else "")
     avoids = split_keywords(profile["avoid_text"] if profile else "")
@@ -261,13 +262,20 @@ def generate_plan(conn, user_id: int, day: str, meal: str, regenerate: bool, wit
     }
     canteen = meal_canteen(profile, meal)
     budget = budget_for(profile, meal)
+    order = order or {}
+    canteen = order.get("canteen") or canteen
+    if order.get("budget") is not None:
+        budget = order["budget"] if budget is None else min(budget, order["budget"])
+    avoids += order.get("avoid", [])
+    if order.get("light"):
+        avoids += ["炸", "辣", "干锅", "油条", "红油"]
     dishes = []
     floor = None
     favorites = {row["dish_id"] for row in conn.execute("SELECT dish_id FROM favorites WHERE user_id=?", (user_id,))} if favorites_only else set()
     if meal == "breakfast":
         combos = breakfast_choices(conn, canteen, budget, allergens, avoids, disliked, excluded)
     else:
-        floors = floors_for_meal(conn, canteen, meal) if favorites_only else [
+        floors = floors_for_meal(conn, canteen, meal) if favorites_only or order else [
             choose_floor(conn, canteen, meal, budget, allergens, avoids, disliked, excluded)
         ]
         combos = []
@@ -275,6 +283,15 @@ def generate_plan(conn, user_id: int, day: str, meal: str, regenerate: bool, wit
             if floor:
                 dishes = conn.execute("SELECT * FROM dishes WHERE canteen=? AND floor=?", (canteen, floor)).fetchall()
                 combos.extend(iter_combos(dishes, budget, allergens, avoids, disliked, excluded))
+        if not combos and order.get("budget") is not None:
+            for floor in floors:
+                candidates = [d for d in conn.execute("SELECT * FROM dishes WHERE canteen=? AND floor=?", (canteen, floor))
+                              if not dish_blocked(d, allergens, avoids, disliked, excluded)]
+                for s in (d for d in candidates if d["plate_role"] == "主食"):
+                    for v in (d for d in candidates if d["plate_role"] == "蔬菜"):
+                        price = price_ceiling(s) + price_ceiling(v)
+                        if price <= budget:
+                            combos.append((s, None, v, price))
     if favorites_only:
         combos = [combo for combo in combos if any(dish and dish["id"] in favorites for dish in combo[:3])]
         if not combos:
@@ -301,12 +318,42 @@ def generate_plan(conn, user_id: int, day: str, meal: str, regenerate: bool, wit
         }
     chosen = None
     exhausted = False
+    history = [r for r in rows_between(conn, user_id, day, day) if r["meal"] in earlier_meals]
+    portions = {}
+    snack_carbs = 0
+    for row in history:
+        values, _, role = describe(row)
+        portions[role] = portions.get(role, 0) + recorded_food(row)[1]
+        if values and row["is_extra"]:
+            snack_carbs += values[6] * row["portion"]
+    goal = profile["goal"] if profile else ""
+    training = bool(profile and str(datetime.fromisoformat(day).weekday()) in (profile["training_days"] or "").split(","))
+    previous_veg = {r["name"] for r in history if r["plate_role"] == "蔬菜"}
+    snacks = sum(1 for r in history if r["is_extra"])
+    def score(combo):
+        staple, protein, veg, _ = combo
+        names = "".join(d["name"] for d in combo[:3] if d)
+        rank = 0
+        if dinner_mode and protein and protein["protein_kind"] and protein["protein_kind"] not in dinner_mode:
+            rank += 10
+        if training or goal == "增肌":
+            rank += (protein["protein_g_min"] or 0) if protein else 0
+        if order.get("light") or goal == "减脂" or snacks:
+            rank += 4 * any(w in names for w in ("清蒸", "白灼", "水煮", "清炒"))
+            rank -= 4 * any(w in names for w in ("炸", "干锅", "红烧"))
+        if history and veg and veg["name"] not in previous_veg:
+            rank += 2
+        if history and veg and portions.get("蔬菜", 0) < 1:
+            rank += 3 * any(w in veg["name"] for w in ("青菜","西兰花","白菜","油菜","菠菜","生菜","菜心"))
+        if history and (portions.get("主食", 0) >= 1 or snack_carbs >= 20):
+            rank += 2 * (staple["name"] in ("米饭", "杂粮饭", "玉米", "馒头"))
+        return rank
     if combos:
-        use_first = first if meal == "lunch" and not regenerate and not dinner_mode else None
-        chosen = pick_combo(combos, shown, regenerate, use_first, dinner_mode)
+        use_first = first if meal == "lunch" and not (regenerate or history or training or goal or order) else None
+        chosen = pick_combo(combos, shown, regenerate, use_first, score)
         if chosen is None and shown:
             exhausted = True
-            chosen = pick_combo(combos, set(), True, None, dinner_mode)
+            chosen = pick_combo(combos, set(), True, None, score)
     if not chosen:
         alt = alternate_canteen(conn, canteen, meal)
         return {
@@ -320,6 +367,19 @@ def generate_plan(conn, user_id: int, day: str, meal: str, regenerate: bool, wit
         }
     staple, protein, vegetable, _total = chosen
     notes = ["这一层合规则的组合已经出完，已从头再抽。"] if exhausted else []
+    if order:
+        terms = [canteen, f"预算上限 {budget:g} 元" if budget is not None else "", "少油少辣优先（按菜名筛选）" if order.get("light") else "", *("避开"+w for w in order.get("avoid", []))]
+        notes.append("本次条件：" + "、".join(filter(None, terms)) + "。")
+        if meal != "breakfast" and not protein:
+            notes.append("按菜价上限无法配齐三类；这份预算内备选只有主食和蔬菜。")
+    if protein and (training or goal == "增肌"):
+        notes.append(("今天有训练，" if training else "按增肌目标，") + "同等条件下优先选蛋白质估算较高的搭配。")
+    if history:
+        notes.append(f"此前已记主食类 {portions.get('主食',0):g} 份、蔬菜类 {portions.get('蔬菜',0):g} 份。")
+        if vegetable and portions.get("蔬菜",0) < 1:
+            notes.append(f"本餐可先留一格给{vegetable['name']}。")
+        if snacks:
+            notes.append(f"已考虑 {snacks} 项文字补记，本餐优先清淡做法。")
     if dinner_mode and protein:
         previous = conn.execute(
             "SELECT d.name FROM current_plans cp JOIN plans p ON p.id=cp.plan_id "

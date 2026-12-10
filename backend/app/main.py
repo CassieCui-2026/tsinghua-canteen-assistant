@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 from datetime import date, timedelta
 
 import hashlib
@@ -9,7 +10,8 @@ import secrets
 from pathlib import Path
 
 from fastapi import FastAPI, File, HTTPException, Request, Response, UploadFile
-from .vision import recognize
+from .vision import recognize, estimate_description
+from .diet import FIELDS, LABEL, MODEL, describe, parse_order, week_review
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
@@ -249,6 +251,7 @@ def update_profile(payload: dict, request: Request):
             "weight_kg",
             "activity",
             "want_numbers",
+            "training_days",
             "budget_breakfast",
             "budget_lunch",
             "budget_dinner",
@@ -287,7 +290,7 @@ def update_profile(payload: dict, request: Request):
                 raise HTTPException(status_code=400, detail="每餐预算须为非负数")
             if (previous and all(plan["canteen"] == canteen for plan in previous)
                     and meal_canteen(current, meal) == canteen and current[f"budget_{meal}"] == budget
-                    and all(current[key] == row[key] for key in ("avoid_text", "allergens_text", "goal"))):
+                    and all(current[key] == row[key] for key in ("avoid_text", "allergens_text", "goal", "training_days"))):
                 continue
             conn.execute("DELETE FROM current_plans WHERE user_id=? AND day=? AND meal=?", args)
             conn.execute("DELETE FROM plans WHERE user_id=? AND day=? AND meal=?", args)
@@ -422,6 +425,13 @@ def create_plan(payload: dict, request: Request):
     day = payload.get("day") or today_str()
     with session() as conn:
         user = user_from_request(conn, request)
+        if payload.get("query"):
+            canteens = [r[0] for r in conn.execute("SELECT name FROM canteen_info")]
+            try:
+                meal, order = parse_order(str(payload["query"])[:300], meal, canteens)
+            except ValueError as exc:
+                raise HTTPException(400, str(exc))
+            return generate_plan(conn, user["id"], day, meal, True, with_reason=False, order=order)
         if payload.get("favorites_only"):
             return generate_plan(conn, user["id"], day, meal, True, with_reason=False, favorites_only=True)
         if not regenerate:
@@ -565,9 +575,15 @@ def save_log(payload: dict, request: Request):
         )
         log_id = cursor.lastrowid
         for item in items:
+            try:
+                portion = float(item.get("portion", 1))
+            except (TypeError, ValueError):
+                raise HTTPException(400, "请填写有效份量")
+            if not math.isfinite(portion) or not 0 < portion <= 100:
+                raise HTTPException(400, "份量必须大于 0 且不超过 100")
             conn.execute(
-                "INSERT INTO meal_items(log_id, dish_id, free_text, portion) VALUES (?, ?, ?, ?)",
-                (log_id, item.get("dish_id"), item.get("free_text") or "", float(item.get("portion") or 1)),
+                "INSERT INTO meal_items(log_id, dish_id, free_text, portion, is_extra) VALUES (?, ?, ?, ?, ?)",
+                (log_id, item.get("dish_id"), item.get("free_text") or "", portion, int(item.get("is_extra") is True)),
             )
         dinner = None
         if meal == "breakfast":
@@ -598,23 +614,19 @@ def get_logs(request: Request, day: str = ""):
                 "SELECT photo_path,memo,outside FROM meal_logs WHERE user_id=? AND day=? AND meal=?",
                 (user["id"], day, meal),
             ).fetchone()
+            items = []
+            for row in logged_items(conn, user["id"], day, meal):
+                values, basis, role = describe(row)
+                name = row["name"] or row["free_text"] or ""
+                label = LABEL.fullmatch(name) or MODEL.fullmatch(name)
+                items.append({"dish_id": row["dish_id"], "name": label[1] if label else name,
+                              "free_text": row["free_text"], "portion": row["portion"], "canteen": row["canteen"],
+                              "role": role, "basis": basis, **dict(zip(FIELDS, values or [None]*8))})
             result[meal] = {
                 "photo_path": log["photo_path"] if log else "",
                 "memo": log["memo"] if log else "",
                 "outside": bool(log and log["outside"]),
-                "items": [
-                    {
-                        "dish_id": item["dish_id"],
-                        "name": item["name"] or item["free_text"],
-                        "free_text": item["free_text"],
-                        "portion": item["portion"],
-                        "canteen": item["canteen"],
-                        "kcal_min": item["kcal_min"],
-                        "kcal_max": item["kcal_max"],
-                        "role": item["plate_role"],
-                    }
-                    for item in logged_items(conn, user["id"], day, meal)
-                ],
+                "items": items,
             }
         summaries = {}
         for row in conn.execute(
@@ -627,6 +639,16 @@ def get_logs(request: Request, day: str = ""):
         ):
             summaries[row["meal"]] = {"canteen": row["canteen"], "names": [row[k] for k in ("staple", "protein", "vegetable") if row[k]]}
         return {"day": day, "meals": result, "plans": summaries}
+
+
+@app.get("/api/review")
+def review(request: Request, day: str = ""):
+    with session() as conn:
+        uid = user_from_request(conn, request)["id"]
+        try:
+            return week_review(conn, uid, day or today_str())
+        except ValueError:
+            raise HTTPException(400, "日期格式应为 YYYY-MM-DD")
 
 
 @app.post("/api/reset-today")
@@ -677,6 +699,25 @@ def dris(request: Request):
                 "protein_g_max": round(2.0 * profile["weight_kg"], 1),
             }
         return {"show": True, "population": population, "rows": [dict(row) for row in rows], "training": extra}
+
+
+@app.post("/api/nutrition/estimate")
+def estimate_extra(request: Request, payload: dict):
+    with session() as conn:
+        user_from_request(conn, request)
+    name = str(payload.get("text") or "").strip()
+    if not 1 <= len(name) <= 160:
+        raise HTTPException(400, "请填写160字以内的食物名称和份量")
+    key = os.getenv("DASHSCOPE_API_KEY")
+    if not key:
+        raise HTTPException(503, "需要百炼密钥；也可用本地估算或包装标签")
+    try:
+        values = estimate_description(name, key)
+    except Exception:
+        raise HTTPException(502, "百炼暂时不可用，可继续手动记餐")
+    if not values:
+        raise HTTPException(422, "无法估算，请补充做法、重量或包装标签")
+    return {"values": values, "record": name+" [估算 "+" ".join(map(str, values))+"]"}
 
 
 @app.post("/api/recognize")

@@ -36,6 +36,7 @@ function emptyMeal(meal: string): Plan {
 }
 
 type Profile = {
+  training_days?: string;
   goal?: string;
   sex?: string;
   age?: number;
@@ -54,7 +55,9 @@ type Profile = {
   allergens_text?: string;
 };
 
-type LogItem = { kcal_min?: number | null; kcal_max?: number | null; canteen?: string; dish_id?: string; name: string; portion: number; role?: string; free_text?: string };
+type Macro = "protein_g" | "fat_g" | "cho_g";
+type Week = { start: string; end: string; days: number; veg: number; foods: number; proteins: string[] };
+type LogItem = Partial<Record<`${Macro}_${"min" | "max"}`, number | null>> & { basis?: string; kcal_min?: number | null; kcal_max?: number | null; canteen?: string; dish_id?: string; name: string; portion: number; role?: string; free_text?: string };
 type MealLog = { memo?: string; outside?: boolean; photo_path?: string; items: LogItem[] };
 type Canteen = { breakfast: boolean; name: string; dish_count: number; blurb?: string };
 type FloorInfo = { floor: string; dish_count: number; hours: string; open: boolean };
@@ -96,6 +99,14 @@ function shortSupply(label?: string) {
   return "食堂菜谱";
 }
 
+function estimatePreview(text: string) {
+  const match = /^(.*?) \[(估算|标签) ([\d. ]+)\]$/.exec(text);
+  if (!match) return text;
+  const values = match[3].split(" ");
+  const range = (i: number) => match[2] === "标签" ? values[i] : values.slice(i*2, i*2+2).join("–");
+  return `${match[1]} · ${match[2]}：${range(0)} 千卡，蛋白质 ${range(1)} 克，脂肪 ${range(2)} 克，碳水 ${range(3)} 克`;
+}
+
 function sourceLabel(source?: string) {
   return source === "rough" ? "粗估" : "成分表";
 }
@@ -121,6 +132,8 @@ export function App() {
   const [deleting, setDeleting] = useState(false);
   const [explaining, setExplaining] = useState(false);
   const [plans, setPlans] = useState<Plan[]>([]);
+  const [orderText, setOrderText] = useState("");
+  const [labelValues, setLabelValues] = useState(["", "", "", ""]);
   const [outside, setOutside] = useState(false);
   const [memo, setMemo] = useState("");
   const [uploading, setUploading] = useState(false);
@@ -265,6 +278,7 @@ export function App() {
   }
 
   function startLog(away: boolean) {
+    setLabelValues(["", "", "", ""]);
     setOutside(away);
     setMemo("");
     setError("");
@@ -293,7 +307,7 @@ export function App() {
     if (saving || uploading) return;
     const items = [
       ...picked.filter((item) => item.dish_id || item.free_text?.trim()),
-      ...[...extras, extra.trim()].filter(Boolean).map((text) => ({ free_text: text, portion: 1 })),
+      ...[...extras, extra.trim()].filter(Boolean).map((text) => ({ free_text: text, portion: 1, is_extra: !outside })),
     ];
     if (!items.length) {
       setError("请先写下吃了什么。");
@@ -323,7 +337,7 @@ export function App() {
     return (
       <main className="app login-page">
         <header className="login-cover">
-          <div className="cover-title"><p className="eyebrow">清华园 · 食堂饮食助手</p><h1>今天吃什么</h1></div>
+          <div className="cover-title"><p className="eyebrow">清华园 · 食堂饮食助手</p><h1>饭有谱</h1></div>
           <img src="/lunch-study.jpg" alt="水彩插画：木托盘上的米饭、番茄炒蛋和青菜" />
         </header>
         <div className="card">
@@ -343,7 +357,7 @@ export function App() {
     <main className={`app page-${view}${logging ? " is-logging" : ""}`}>
       <header className="top">
         <div>
-          <p className="eyebrow">清华园 · 食堂饮食助手</p>
+          <p className="eyebrow">饭有谱 · 清华园</p>
           <h1>{view === "today" ? (logging ? "记下这一餐" : "今日三餐") : view === "menu" ? "食堂菜单" : view === "records" ? "我的食堂记录" : "饮食档案"}</h1>
         </div>
         <div className="avatar">{me?.display_name?.slice(0, 1)}</div>
@@ -365,6 +379,22 @@ export function App() {
               );
             })}
           </section>
+          <form className="card" onSubmit={async event => {
+            event.preventDefault();
+            const version = ++requestVersion.current;
+            setError("");
+            try {
+              const next = await api<Plan>("/api/plans/generate", { method: "POST", body: JSON.stringify({meal, query: orderText}) });
+              if (version !== requestVersion.current) return;
+              if (!next.ok) { setError(next.message || "暂无符合条件的搭配"); return; }
+              const target = meals.find(([key]) => key === next.meal)?.[0] || meal;
+              await openMeal(target);
+              setSummaries(s => ({ ...s, [target]: {canteen: next.canteen || "", names: next.items.map(i => i.name)} }));
+            } catch (err) { setError(err instanceof Error ? err.message : "点餐失败"); }
+          }}>
+            <label className="field">一句话点餐<input value={orderText} onChange={e => setOrderText(e.target.value)} placeholder="午餐 15 元以内，想吃清淡点" maxLength={300} /></label>
+            <button className="btn small" disabled={!orderText.trim()}>按这句话搭配</button>
+          </form>
           <section className="card hero">
             <div className="card-kicker">{mealLabel(meal)} · {plan?.canteen} {plan?.floor}</div>
             {sortDishes(plan?.items || []).map((item) => (
@@ -437,6 +467,15 @@ export function App() {
               </div>
               <div className="row">
                 {favoriteButton(item)}
+                <button className="chip" disabled={uploading || saving || !item.name.trim()} onClick={async () => {
+                  setUploading(true); setError("");
+                  try {
+                    const data = await api<{record:string}>("/api/nutrition/estimate",{method:"POST", body:JSON.stringify({text:item.name})});
+                    setPicked(old => old.map(entry => entry === item ? {...entry,free_text:data.record} : entry));
+                  } catch(err) { setError(err instanceof Error ? err.message : "估算失败"); }
+                  finally { setUploading(false); }
+                }}>百炼估算一份营养</button>
+                {item.free_text?.includes("[估算 ") && <small>{estimatePreview(item.free_text)}（按一份，保存时折算）</small>}
                 <button className="btn secondary small" onClick={() => setPicked(picked.filter((_, i) => i !== index))}>移除</button>
                 {[1, 0.5, 0.25].map((portion) => (
                   <button key={portion} className={item.portion === portion ? "btn small" : "btn secondary small"} onClick={() => setPicked(picked.map((entry, entryIndex) => entryIndex === index ? { ...entry, portion } : entry))}>{portionLabel(portion)}</button>
@@ -453,7 +492,7 @@ export function App() {
               )}
             </div>
           ))}
-          {extras.map((text) => <div key={text} className="muted">补记 · {text}</div>)}
+          {extras.map((text,i) => <div key={i} className="muted">补记 · {estimatePreview(text)} <button className="chip" onClick={() => setExtras(old=>old.filter((_,j)=>j!==i))}>移除</button></div>)}
           <label className="field">{outside ? "这餐吃了什么" : "再补记一项"}
             <div className="row">
               <input placeholder="豆浆、饮料、加餐" value={extra} onChange={(event) => setExtra(event.target.value)} />
@@ -461,6 +500,22 @@ export function App() {
             </div>
           </label>
           <label className="field">随手记<textarea rows={3} value={memo} onChange={(event) => setMemo(event.target.value)} placeholder="今天心情怎么样？这道菜口味如何？" /></label>
+          <button className="chip" disabled={!extra.trim() || saving || uploading} onClick={async () => {
+            setUploading(true); setError("");
+            try {
+              const data = await api<{record:string}>("/api/nutrition/estimate",{method:"POST",body:JSON.stringify({text:extra.trim()})});
+              setExtras(old=>[...old,data.record]); setExtra("");
+            } catch(err) { setError(err instanceof Error ? err.message : "估算失败"); }
+            finally { setUploading(false); }
+          }}>发送补记描述至百炼估算并添加</button>
+          <details><summary>按包装标签补记</summary>
+            <p className="muted">在上方补记框输入食物名称，下面填写实际吃下这一份对应的标签数值。</p>
+            {["热量（千卡）","蛋白质（克）","脂肪（克）","碳水（克）"].map((label,i) =>
+              <label className="field" key={label}>{label}<input type="number" min="0" step="any" value={labelValues[i]} onChange={e => setLabelValues(old => old.map((v,j) => i===j ? e.target.value : v))}/></label>)}
+            <button className="chip" disabled={!extra.trim() || labelValues.some(v => !v.trim() || !Number.isFinite(+v) || +v<0 || +v>10000)} onClick={() => {
+              setExtras(old => [...old, extra.trim()+" [标签 "+labelValues.map(Number).join(" ")+"]"]); setExtra(""); setLabelValues(["","","",""]);
+            }}>加入这一项标签记录</button>
+          </details>
           <label className="field">餐盘照片
             <input type="file" disabled={uploading || saving} accept="image/*" onChange={async (event) => {
               const file = event.target.files?.[0];
@@ -481,7 +536,7 @@ export function App() {
               finally { setUploading(false); }
             }} />
           </label>
-          {uploading && <p>正在上传照片…</p>}
+          {uploading && <p>正在处理，请稍候…</p>}
           {photoPath && <img className="meal-photo" src={photoPath} alt="本餐照片预览" />}
           {photoFile && <button className="btn secondary" disabled={uploading || saving} onClick={async () => {
             setUploading(true);
@@ -571,6 +626,12 @@ export function App() {
               </div>
           </section>
           <section className="card">
+              <h2>每周训练安排</h2>
+              <div className="chips">{["一","二","三","四","五","六","日"].map((d,i) => {
+                const days = (profile.training_days || "").split(",").filter(Boolean);
+                const selected = days.includes(String(i));
+                return <button key={d} aria-pressed={selected} className={selected?"chip on":"chip"} onClick={() => setProfile({...profile,training_days:(selected?days.filter(v=>v!==String(i)):[...days,String(i)]).sort().join(",")})}>周{d}</button>;
+              })}</div>
               <h2>三餐餐厅与预算</h2>
               {meals.map(([key, label]) => (
                 <div key={key} className="meal-settings"><label className="field">{label}餐厅
@@ -645,6 +706,7 @@ function energy(items: LogItem[]) {
 }
 
 function Records({ favoriteButton }: { favoriteButton: (item: LogItem) => React.ReactNode }) {
+  const [weeks,setWeeks] = useState<Week[]>([]);
   const [dates, setDates] = useState<string[]>([]);
   const [date, setDate] = useState("");
   const [records, setRecords] = useState<Record<string, MealLog> | null>(null);
@@ -665,6 +727,8 @@ function Records({ favoriteButton }: { favoriteButton: (item: LogItem) => React.
   useEffect(() => {
     if (!date) return;
     let active = true;
+    setWeeks([]);
+    api<Week[]>(`/api/review?day=${date}`).then(data => { if(active) setWeeks(data); }).catch(err => { if(active) setError(err.message); });
     setError("");
     api<{ meals: Record<string, MealLog> }>(`/api/logs?day=${date}`).then((data) => {
       if (active) setRecords(data.meals);
@@ -685,10 +749,20 @@ function Records({ favoriteButton }: { favoriteButton: (item: LogItem) => React.
         <div className="muted">当日已记录热量（估算）</div>
         <strong className="energy-total">{allItems.length ? total.text : "尚无用餐记录"}</strong>
         {total.missing > 0 && <div className="muted">{total.missing} 项缺少热量数据，未计入合计。</div>}
+        {([["protein_g","蛋白质"],["fat_g","脂肪"],["cho_g","碳水"]] as const).map(([key,label]) => {
+          const known = allItems.filter(i => i[`${key}_min`] != null && i[`${key}_max`] != null);
+          const sum = (side:"min"|"max") => known.reduce((n,i) => n + (i[`${key}_${side}`] || 0)*i.portion,0);
+          return <div key={key}>{label} · {known.length ? roundRange(sum("min"),sum("max")," 克") : "暂无估算"}</div>;
+        })}
       </>}
       {date && <button className="btn small" onClick={() => setExportOpen(true)}>导出</button>}
       {exportOpen && <ImageExport date={date} dates={dates} close={() => setExportOpen(false)} />}
     </section>
+    {!!weeks.length && <section className="card"><h2>两周饮食回顾</h2>
+      {weeks.map(w => <p key={w.end}><strong>{w.start} 至 {w.end}</strong><br/>{w.days ? `已记录 ${w.days} 天，出现蔬菜类的有 ${w.veg} 天，共 ${w.foods} 种记录名称。已辨认的蛋白质来源：${w.proteins.join("、") || "暂无"}。` : "这七天没有记录。"}</p>)}
+      {weeks.length === 2 && weeks.every(w=>w.days>0) && <p>在有记录的日子中，出现蔬菜类的比例从前七天的 {Math.round(100*weeks[1].veg/weeks[1].days)}% 变为最近七天的 {Math.round(100*weeks[0].veg/weeks[0].days)}%。</p>}
+      <div className="muted">按所选日期向前比较两个连续七天。缺记日、未辨认的食材均不推断。</div>
+    </section>}
     {error ? <p className="error">{error}</p> : !records && <p className="muted">正在读取记录…</p>}
     {records && meals.map(([key, label]) => {
       const items = records[key]?.items || [];
@@ -701,6 +775,7 @@ function Records({ favoriteButton }: { favoriteButton: (item: LogItem) => React.
           <div className="dish dish-head" key={index}>
             <span>{item.name} <small className="muted">{item.portion} 份</small></span>
             <span className="muted">{energy([item]).text}</span>
+            <small className="muted">{item.basis}</small>
             {favoriteButton(item)}
           </div>
         )) : <p className="muted">尚未记录</p>}
