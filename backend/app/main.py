@@ -10,8 +10,9 @@ import secrets
 from pathlib import Path
 
 from fastapi import FastAPI, File, HTTPException, Request, Response, UploadFile
-from .vision import recognize, estimate_description
-from .diet import FIELDS, LABEL, MODEL, describe, parse_order, week_review
+from .vision import recognize, estimate_description, model_json
+from .diet import FIELDS, LABEL, MODEL, describe, week_review
+from .order import enhance_order, parse_order, supported_order
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
@@ -427,10 +428,23 @@ def create_plan(payload: dict, request: Request):
         user = user_from_request(conn, request)
         if payload.get("query"):
             canteens = [r[0] for r in conn.execute("SELECT name FROM canteen_info")]
+            query = str(payload["query"]).strip()[:300]
+            previous = saved_order(conn, user["id"], day, meal)
+            names = [r[0] for r in conn.execute("SELECT DISTINCT name FROM dishes")]
             try:
-                meal, order = parse_order(str(payload["query"])[:300], meal, canteens)
+                meal, order = parse_order(query, meal, canteens, previous, names)
             except ValueError as exc:
                 raise HTTPException(400, str(exc))
+            key = os.environ.get("DASHSCOPE_API_KEY")
+            if payload.get("interpret_with_model") is True and key:
+                try:
+                    order = enhance_order(query, order, lambda prompt: model_json(prompt, key, timeout=8))
+                except (KeyError, ValueError, TypeError, AttributeError, OSError):
+                    order["parser_note"] = "百炼暂时不可用，已按本地识别出的条件筛选。"
+            elif payload.get("interpret_with_model") is True:
+                order["parser_note"] = "百炼密钥未配置，已按本地识别出的条件筛选。"
+            if not supported_order(query, {k: v for k, v in order.items() if k != "parser_note"}):
+                raise HTTPException(400, "没识别到可筛选的条件。可以写菜名、食材、食堂、口味或预算")
             return generate_plan(conn, user["id"], day, meal, True, with_reason=False, order=order)
         if payload.get("favorites_only"):
             return generate_plan(conn, user["id"], day, meal, True, with_reason=False, favorites_only=True)

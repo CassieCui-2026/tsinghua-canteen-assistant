@@ -1,7 +1,6 @@
 """Local food estimates, dietary history, and meal-request parsing."""
 import re
 import math
-import unicodedata
 from datetime import date, timedelta
 
 from .nutrition import RECIPES, ROUGH, recipe_range
@@ -131,61 +130,3 @@ def week_review(conn, uid, day):
                        "veg": len(veg), "foods": len({recorded_food(r)[0] for r in rows}),
                        "proteins": sorted({r["protein_kind"] for r in rows if r["protein_kind"]})})
     return result
-
-
-CUISINES = {
-    "川菜": {
-        "terms": ("川菜", "川味", "四川菜", "四川风味"),
-        "categories": ("四川风味", "川南荤豆花"),
-        "names": ("川味", "川南", "宫保鸡丁", "麻婆豆腐", "鱼香肉丝", "鱼香茄子",
-                  "回锅肉", "水煮肉片", "水煮牛肉", "辣子鸡", "自贡小煎鸡"),
-    },
-    "湘菜": {
-        "terms": ("湘菜", "湘味", "湖南菜", "湖南风味"),
-        "categories": ("湖南风味", "湘潭风味"),
-        "names": ("湘味", "剁椒鱼头", "小炒黄牛肉", "辣椒炒肉"),
-    },
-    "粤菜": {
-        "terms": ("粤菜", "粤味", "广东菜", "广东风味"),
-        "categories": ("广东风味", "港式烧腊"),
-        "names": ("粤式", "白切鸡", "广式烧鸭", "豉汁蒸排骨"),
-    },
-}
-
-
-def cuisine_basis(dish, cuisine):
-    rules = CUISINES[cuisine]
-    category = dish["category"]
-    if any(term in dish["name"] for term in rules["names"]):
-        return f"菜名「{dish['name']}」"
-    other_markers = {"川菜": ("湘味", "湖南", "粤式"), "湘菜": ("川味", "粤式"), "粤菜": ("川味", "湘味")}
-    if any(marker in dish["name"] for marker in other_markers[cuisine]):
-        return ""
-    if category in rules["categories"]:
-        return f"菜单分类「{category}」"
-    return ""
-
-
-def parse_order(text, default_meal, canteens):
-    text = unicodedata.normalize("NFKC", text)
-    meal = next((key for term, key in [("早", "breakfast"), ("午", "lunch"), ("中饭", "lunch"), ("晚", "dinner")] if term in text), default_meal)
-    money = re.search(r"(\d+(?:\.\d+)?)\s*[元块]", text)
-    canteen = next((name for name in canteens if name in text), "")
-    light = any(w in text for w in ("清淡", "少油", "不油", "少辣"))
-    avoid = []
-    for segment in re.findall(r"(?:不吃|不要|忌口)\s*(.+?)(?=不吃|不要|忌口|想吃|预算|[。;]|$)", text):
-        for word in re.split(r"[、,，\s]+|以及|还有|和|及", segment):
-            if word and not any(term in word for term in ("元","块","清淡","预算","午餐","晚餐","早餐")):
-                avoid.append(word)
-    requested = [cuisine for cuisine, rules in CUISINES.items() if any(term in text for term in rules["terms"])]
-    if len(requested) > 1:
-        raise ValueError("一次请选择一种菜系：川菜、湘菜或粤菜")
-    cuisine = requested[0] if requested else ""
-    excluded_cuisine = any(word in rules["terms"] for word in avoid for rules in CUISINES.values())
-    if excluded_cuisine:
-        raise ValueError("可指定想吃的菜系；如需避开，请填写具体食材或菜名")
-    if not cuisine and re.search(r"(?:想吃|来点|来个)(?:东北|江浙|淮扬|西北|云南|鲁|闽|徽|浙|苏|赣|韩|日|泰|印度)菜", text):
-        raise ValueError("目前可按川菜、湘菜、粤菜找搭配")
-    if not (money or canteen or light or avoid or cuisine or meal != default_meal or any(w in text for w in ("早餐","午餐","晚餐"))):
-        raise ValueError("可输入餐次、食堂、金额、菜系、清淡或“不吃某食材”")
-    return meal, {"budget": float(money[1]) if money else None, "canteen": canteen, "light": light, "avoid": avoid, "cuisine": cuisine}

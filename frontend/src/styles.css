@@ -143,3 +143,5 @@ input, select, textarea { border-radius: 5px; min-width: 0; color: var(--ink); }
   .meal-list .meal-row { padding: 8px; }
   .image-export .date-range { grid-template-columns: 1fr; }
 }
+.order-model { display: flex; align-items: center; gap: .5rem; margin: .5rem 0 1rem; font-size: .85rem; }
+.order-model input { width: auto; margin: 0; }

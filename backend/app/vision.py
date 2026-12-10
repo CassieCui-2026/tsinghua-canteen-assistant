@@ -48,13 +48,13 @@ def recognize(image, mime, dishes):
     return result
 
 
-def model_json(content, key):
+def model_json(content, key, timeout=45):
     payload = {"model": os.getenv("VISION_MODEL", "qwen3-vl-plus"),
                "messages": [{"role": "user", "content": content}]}
     base = os.getenv("VISION_BASE_URL", "https://dashscope.aliyuncs.com/compatible-mode/v1")
     req = request.Request(base.rstrip("/") + "/chat/completions", data=json.dumps(payload).encode(),
                           headers={"Authorization": "Bearer " + key, "Content-Type": "application/json"})
-    with request.urlopen(req, timeout=45) as response:
+    with request.urlopen(req, timeout=timeout) as response:
         answer = json.load(response)["choices"][0]["message"]["content"]
     return _extract_json(answer)
 

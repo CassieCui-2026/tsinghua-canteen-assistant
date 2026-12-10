@@ -134,6 +134,7 @@ export function App() {
   const [explaining, setExplaining] = useState(false);
   const [plans, setPlans] = useState<Plan[]>([]);
   const [orderText, setOrderText] = useState("");
+  const [interpretWithModel, setInterpretWithModel] = useState(true);
   const [changingPlan, setChangingPlan] = useState(false);
   const [labelValues, setLabelValues] = useState(["", "", "", ""]);
   const [outside, setOutside] = useState(false);
@@ -404,22 +405,40 @@ export function App() {
           </section>
           <form className="card" onSubmit={async event => {
             event.preventDefault();
+            if (changingPlan || !orderText.trim()) return;
             const version = ++requestVersion.current;
+            setChangingPlan(true);
             setError("");
             try {
-              const next = await api<Plan>("/api/plans/generate", { method: "POST", body: JSON.stringify({meal, query: orderText}) });
+              const next = await api<Plan>("/api/plans/generate", {
+                method: "POST", body: JSON.stringify({meal, query: orderText, interpret_with_model: interpretWithModel}),
+              });
               if (version !== requestVersion.current) return;
               if (!next.ok) { setError(next.message || "暂无符合条件的搭配"); return; }
               const target = meals.find(([key]) => key === next.meal)?.[0] || meal;
               await openMeal(target);
               setSummaries(s => ({ ...s, [target]: {canteen: next.canteen || "", names: next.items.map(i => i.name)} }));
-            } catch (err) { setError(err instanceof Error ? err.message : "点餐失败"); }
+            } catch (err) {
+              if (version === requestVersion.current) setError(err instanceof Error ? err.message : "点餐失败");
+            } finally {
+              setChangingPlan(false);
+            }
           }}>
-            <label className="field">一句话点餐<input value={orderText} onChange={e => setOrderText(e.target.value)} placeholder="想吃川菜，预算 30 元" maxLength={300} /></label>
-            <button className="btn small" disabled={!orderText.trim() || changingPlan}>按这句话搭配</button>
+            <label className="field">一句话点餐<input value={orderText} onChange={e => setOrderText(e.target.value)} placeholder="晚饭二十五元内，紫荆园二楼，想吃鸡肉" maxLength={300} /></label>
+            <label className="order-model"><input type="checkbox" checked={interpretWithModel} onChange={e => setInterpretWithModel(e.target.checked)} /> 提交时发送这句话给百炼理解</label>
+            <div className="row">
+              <button className="btn small" disabled={!orderText.trim() || changingPlan}>{changingPlan ? "正在搭配…" : "按这句话搭配"}</button>
+              {["想吃川菜，预算30元", "午餐25元以内，要一份盖饭"].map(example => (
+                <button type="button" key={example} className="chip" disabled={changingPlan} onClick={() => setOrderText(example)}>{example}</button>
+              ))}
+            </div>
           </form>
           <section className="card hero">
             <div className="card-kicker">{mealLabel(meal)} · {plan?.canteen} {plan?.floor}</div>
+            {!!plan?.items.length && plan.items.every(item => item.price_max != null) && (
+              <p className="muted">整餐估价 {plan.items.reduce((sum, item) => sum + (item.price_min ?? item.price_max ?? 0), 0)
+                }–{plan.items.reduce((sum, item) => sum + (item.price_max ?? 0), 0)} 元</p>
+            )}
             {sortDishes(plan?.items || []).map((item) => (
               <div className="dish" key={item.id}>
                 <div className="dish-head">

@@ -6,7 +6,8 @@ from unittest.mock import patch
 
 from fastapi import Response
 from app import db, main
-from app.diet import cuisine_basis, parse_order, text_estimate, valid_ranges
+from app.diet import text_estimate, valid_ranges
+from app.order import SPICY, cuisine_basis, enhance_order, parse_order
 
 
 class MealFlow(unittest.TestCase):
@@ -48,8 +49,35 @@ class MealFlow(unittest.TestCase):
         self.assertIsNone(text_estimate("看不清食材")[0])
         self.assertFalse(valid_ranges([10,5]*4))
         self.assertEqual(text_estimate("外卖 [估算 200 300 10 15 5 7 20 40]")[0],[200,300,10,15,5,7,20,40])
-        self.assertEqual(parse_order("想吃川菜，预算３０元", "lunch", [])[1]["cuisine"], "川菜")
+        self.assertEqual(parse_order("想吃川菜，预算３０元", "lunch", [])[1]["cuisines"], ["川菜"])
         self.assertFalse(cuisine_basis({"name": "湘味蒸腊鸡", "category": "四川风味"}, "川菜"))
+
+    def test_order_interpretation_and_follow_up(self):
+        query = "晚饭二十五块以内，想吃鸡肉，别放辣，紫荆园二楼"
+        meal, order = parse_order(query, "lunch", ["紫荆园"])
+        self.assertEqual(meal, "dinner")
+        self.assertEqual(order["budget"], 25)
+        self.assertEqual(order["canteens"], ["紫荆园"])
+        self.assertEqual(order["floors"], ["2F"])
+        self.assertEqual(order["prefer_foods"], ["鸡肉"])
+        self.assertEqual(order["avoid"], ["辣"])
+        self.assertTrue(order["no_spicy"])
+        _, refined = parse_order("再换一下，预算二十", meal, ["紫荆园"], order)
+        self.assertEqual(refined["budget"], 20)
+        self.assertEqual(refined["floors"], ["2F"])
+        self.assertTrue(refined["no_spicy"])
+
+        text = "练完腿想吃点顶饱的，预算25元，不吃牛肉"
+        _, base = parse_order(text, "dinner", [])
+        enriched = enhance_order(text, base, lambda _: {"hints": [
+            {"type": "style", "value": "高蛋白", "quote": "练完腿"},
+            {"type": "like", "value": "牛肉", "quote": "牛肉"},
+            {"type": "avoid", "value": "鸡肉", "quote": "不吃鱼"},
+        ]})
+        self.assertIn("高蛋白", enriched["prefer_styles"])
+        self.assertNotIn("牛肉", enriched["prefer_foods"])
+        self.assertEqual(enriched["avoid"], ["牛肉"])
+        self.assertEqual(enriched["budget"], 25)
 
     def test_cuisine_rerolls_keep_constraints_and_change_main(self):
         seed = Path(__file__).resolve().parents[1] / "data"
@@ -86,3 +114,14 @@ class MealFlow(unittest.TestCase):
                     miss = main.create_plan({**payload, "query": "想吃川菜，预算1元"}, None)
                     self.assertFalse(miss["ok"])
                     self.assertIn("川菜", miss["message"])
+                    plan = main.create_plan({
+                        **payload, "query": "晚饭二十五块以内，想吃鸡肉，别放辣，紫荆园二楼"
+                    }, None)
+                    self.assertTrue(plan["ok"], plan)
+                    self.assertEqual((plan["meal"], plan["canteen"], plan["floor"]), ("dinner", "紫荆园", "2F"))
+                    self.assertLessEqual(sum(d["price_max"] for d in plan["items"]), 25)
+                    self.assertFalse(any(word in d["name"] for word in SPICY for d in plan["items"]))
+                    bowl = main.create_plan({**payload, "query": "午餐25元以内，要一份盖饭"}, None)
+                    self.assertTrue(bowl["ok"], bowl)
+                    self.assertEqual(len(bowl["items"]), 1)
+                    self.assertIn("滑蛋饭", bowl["items"][0]["name"])

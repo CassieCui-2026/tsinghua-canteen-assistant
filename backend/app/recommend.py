@@ -8,7 +8,8 @@ from collections import Counter
 from datetime import datetime, timedelta, timezone
 
 from .nutrition import RECIPES
-from .diet import cuisine_basis, describe, recorded_food, rows_between
+from .diet import describe, recorded_food, rows_between
+from .order import FOODS, FRIED, SPICY, dish_preferences, food_matches, matched_cuisine, matches_form
 from .catalog import AREAS
 from .llm import explain_plate, template_reason
 
@@ -55,7 +56,9 @@ def floors_for_meal(conn, canteen: str, meal: str) -> list[str] | None:
 def dish_blocked(dish, allergens: list[str], avoids: list[str], disliked: set[str], excluded: set[str]) -> bool:
     if dish["id"] in disliked or dish["id"] in excluded:
         return True
-    return matches_ingredient(dish, (*allergens, *avoids))
+    return matches_ingredient(dish, (*allergens, *avoids)) or any(
+        term in FOODS and food_matches(dish, term) for term in (*allergens, *avoids)
+    )
 
 
 def matches_ingredient(dish, words) -> bool:
@@ -77,16 +80,18 @@ def combo_key(staple, protein, vegetable):
     return tuple(item["id"] if item is not None else None for item in (staple, protein, vegetable))
 
 
-def breakfast_choices(conn, canteen, budget=None, allergens=(), avoids=(), disliked=(), excluded=()):
+def breakfast_choices(conn, canteen, budget=None, allergens=(), avoids=(), disliked=(), excluded=(), order=None):
     staples = ("包子", "肉包", "菜包", "大包", "烧麦", "煎饼", "烧饼", "鸡蛋饼", "花卷", "馒头", "发糕", "油条", "豆沙包", "玉米贴饼")
     sides = ("茶叶蛋", "卤鸡蛋", "热卤鸡蛋", "煮鸡蛋", "水煮蛋", "白煮蛋", "荷包蛋")
     choices = []
     singles = []
     for floor in floors_for_meal(conn, canteen, "breakfast"):
+        if order and order.get("floors") and floor not in order["floors"]:
+            continue
         rows = conn.execute("SELECT * FROM dishes WHERE canteen=? AND floor=?", (canteen, floor))
         mains, porridges, extras = [], [], []
         for dish in rows:
-            if dish_blocked(dish, allergens, avoids, disliked, excluded):
+            if dish_blocked(dish, allergens, avoids, disliked, excluded) or (order and not dish_preferences(dish, order)):
                 continue
             name = dish["name"].strip()
             if name.endswith(staples):
@@ -259,6 +264,44 @@ def meal_canteen(profile, meal: str) -> str:
     return "紫荆园"
 
 
+def requested_combos(conn, canteen, meal, budget, allergens, avoids, disliked, excluded, order):
+    filters = (allergens, avoids, disliked, excluded)
+    places = order.get("canteens") or []
+    if not places:
+        if order.get("any_canteen") or order.get("preferred_canteen"):
+            places = [row["name"] for row in conn.execute("SELECT name FROM canteen_info ORDER BY name")]
+        else:
+            places = [order.get("canteen") or canteen]
+    combos, partials = [], []
+    for place in places:
+        if meal == "breakfast" and not order.get("single"):
+            combos.extend(breakfast_choices(conn, place, budget, *filters, order=order))
+            continue
+        for floor in floors_for_meal(conn, place, meal):
+            if order.get("floors") and floor not in order["floors"]:
+                continue
+            rows = conn.execute("SELECT * FROM dishes WHERE canteen=? AND floor=?", (place, floor))
+            eligible = [dish for dish in rows if dish_preferences(dish, order) and not dish_blocked(dish, *filters)]
+            if order.get("single"):
+                forms = order.get("forms", [])
+                if forms:
+                    eligible = [dish for dish in eligible if any(matches_form(dish, form) for form in forms)]
+                combos.extend((dish, None, None, price_ceiling(dish)) for dish in eligible
+                              if (forms or dish["plate_role"] == "套餐" or any(food_matches(dish, food) for food in order.get("prefer_foods", []) + order.get("require_foods", [])))
+                              and (budget is None or price_ceiling(dish) <= budget))
+                continue
+            complete = iter_combos(eligible, budget, [], [], set(), set())
+            combos.extend(complete)
+            if not complete and order.get("budget") is not None:
+                staples = [dish for dish in eligible if dish["plate_role"] == "主食"]
+                vegetables = [dish for dish in eligible if dish["plate_role"] == "蔬菜"]
+                for staple, vegetable in itertools.product(staples, vegetables):
+                    price = price_ceiling(staple) + price_ceiling(vegetable)
+                    if price <= budget:
+                        partials.append((staple, None, vegetable, price))
+    return combos or partials
+
+
 def generate_plan(conn, user_id: int, day: str, meal: str, regenerate: bool, with_reason: bool = True, favorites_only: bool = False, order=None) -> dict:
     profile = conn.execute("SELECT * FROM profiles WHERE user_id=?", (user_id,)).fetchone()
     allergens = split_keywords(profile["allergens_text"] if profile else "")
@@ -282,12 +325,12 @@ def generate_plan(conn, user_id: int, day: str, meal: str, regenerate: bool, wit
     if order.get("budget") is not None:
         budget = order["budget"] if budget is None else min(budget, order["budget"])
     avoids += order.get("avoid", [])
-    if order.get("light"):
-        avoids += ["炸", "辣", "干锅", "油条", "红油"]
     dishes = []
     floor = None
     favorites = {row["dish_id"] for row in conn.execute("SELECT dish_id FROM favorites WHERE user_id=?", (user_id,))} if favorites_only else set()
-    if meal == "breakfast":
+    if order:
+        combos = requested_combos(conn, canteen, meal, budget, allergens, avoids, disliked, excluded, order)
+    elif meal == "breakfast":
         combos = breakfast_choices(conn, canteen, budget, allergens, avoids, disliked, excluded)
     else:
         floors = floors_for_meal(conn, canteen, meal) if favorites_only or order else [
@@ -298,23 +341,30 @@ def generate_plan(conn, user_id: int, day: str, meal: str, regenerate: bool, wit
             if floor:
                 dishes = conn.execute("SELECT * FROM dishes WHERE canteen=? AND floor=?", (canteen, floor)).fetchall()
                 combos.extend(iter_combos(dishes, budget, allergens, avoids, disliked, excluded))
-        if not combos and order.get("budget") is not None:
-            for floor in floors:
-                candidates = [d for d in conn.execute("SELECT * FROM dishes WHERE canteen=? AND floor=?", (canteen, floor))
-                              if not dish_blocked(d, allergens, avoids, disliked, excluded)]
-                for s in (d for d in candidates if d["plate_role"] == "主食"):
-                    for v in (d for d in candidates if d["plate_role"] == "蔬菜"):
-                        price = price_ceiling(s) + price_ceiling(v)
-                        if price <= budget:
-                            combos.append((s, None, v, price))
     if favorites_only:
         combos = [combo for combo in combos if any(dish and dish["id"] in favorites for dish in combo[:3])]
         if not combos:
             return {"ok": False, "meal": meal, "canteen": canteen, "items": [],
                     "message": "这家食堂暂无符合本餐预算和偏好的收藏搭配。可以在记餐时或在「我的食堂记录」里给喜欢的菜点心。"}
-    cuisine = order.get("cuisine")
-    if cuisine:
-        combos = [combo for combo in combos if combo[1] and cuisine_basis(combo[1], cuisine)]
+    cuisines = order.get("cuisines") or ([order["cuisine"]] if order.get("cuisine") else [])
+    required = order.get("require_foods", [])
+
+    def matches_request(combo):
+        if cuisines:
+            main = combo[1] or (combo[0] if order.get("single") else None)
+            if main is None or not matched_cuisine(main, order)[0]:
+                return False
+        return all(any(food_matches(dish, food) for dish in combo[:3] if dish) for food in required)
+
+    combos = [combo for combo in combos if matches_request(combo)]
+    searched_campus = False
+    if not combos and (cuisines or required or order.get("forms")) and not any(
+        order.get(key) for key in ("canteen", "canteens", "floors", "any_canteen", "preferred_canteen")
+    ):
+        searched_campus = True
+        campus_order = {**order, "any_canteen": True}
+        combos = [combo for combo in requested_combos(conn, canteen, meal, budget, allergens, avoids,
+                                                     disliked, excluded, campus_order) if matches_request(combo)]
     prior_plans = plan_history(conn, user_id, day, meal)
     shown = {(row["staple_id"], row["protein_id"], row["vegetable_id"]) for row in prior_plans}
     name_col = "staple_name" if meal == "breakfast" else "main_name"
@@ -374,43 +424,96 @@ def generate_plan(conn, user_id: int, day: str, meal: str, regenerate: bool, wit
             rank += 3 * any(w in veg["name"] for w in ("青菜","西兰花","白菜","油菜","菠菜","生菜","菜心"))
         if history and (portions.get("主食", 0) >= 1 or snack_carbs >= 20):
             rank += 2 * (staple["name"] in ("米饭", "杂粮饭", "玉米", "馒头"))
-        explicit_cuisine = bool(cuisine and protein and cuisine_basis(protein, cuisine).startswith("菜名"))
-        if cuisine and staple["name"] in ("米饭", "杂粮饭"):
+        if cuisines and staple["name"] in ("米饭", "杂粮饭"):
             rank += 3
         if order or regenerate:
             name = combo_main(combo)
-            return (name != recent_main, -past_mains[name], explicit_cuisine, unseen, rank)
+            preferred_foods = sum(any(food_matches(d, food) for d in combo[:3] if d)
+                                  for food in order.get("prefer_foods", []))
+            style = set(order.get("prefer_styles", []))
+            taste = 0
+            if order.get("light") or style & {"清淡", "低脂"}:
+                taste -= sum(word in names for word in SPICY + FRIED)
+                taste += any(word in names for word in ("清蒸", "白灼", "清炒", "蒸蛋"))
+            if "香辣" in style and not order.get("no_spicy"):
+                taste += any(word in names for word in SPICY)
+            if "多蔬菜" in style:
+                rank += 3 * sum(any(word in d["name"] for word in ("青菜", "菠菜", "油菜", "白菜", "西兰花", "菜心"))
+                                for d in combo[:3] if d)
+            if "高蛋白" in style:
+                rank += sum((d["protein_g_min"] or 0) for d in combo[:3] if d)
+            if "低脂" in style:
+                rank -= sum((d["fat_g_min"] or 0) for d in combo[:3] if d)
+            if "低热量" in style:
+                rank -= sum((d["kcal_max"] or 0) for d in combo[:3] if d) / 25
+            if "管饱" in style:
+                rank += 3 * any(food_matches(staple, food) for food in ("米饭", "面条"))
+            if "实惠" in style and combo[3] != float("inf"):
+                rank -= combo[3]
+            location = int(staple["canteen"] == order.get("preferred_canteen")) + int(staple["floor"] in order.get("preferred_floors", []))
+            explicit_cuisine = matched_cuisine(protein or staple, order)[1].startswith("菜名")
+            return (preferred_foods, name != recent_main, -past_mains[name], taste, location, explicit_cuisine, unseen, rank)
         return (unseen, rank)
     if combos:
         use_first = first if meal == "lunch" and not (regenerate or history or training or goal or order) else None
         chosen = pick_combo(combos, shown, regenerate, use_first, score)
         exhausted = bool(chosen and combo_key(*chosen[:3]) in shown)
     if not chosen:
-        alt = None if cuisine else alternate_canteen(conn, canteen, meal)
+        alt = None if order else alternate_canteen(conn, canteen, meal)
+        conditions = "、".join([*cuisines, *required, *order.get("floors", []), *order.get("forms", [])])
         return {
             "ok": False,
             "canteen": canteen,
             "floor": floor,
             "meal": meal,
-            "message": (f"{canteen}的本餐菜单中，暂未找到符合预算与忌口的{cuisine}搭配。可以试试指定其他食堂。"
-                        if cuisine else "当前食堂的菜单中没有符合预算和偏好的早餐，请查看窗口供应。"
+            "message": (f"按当前预算和地点，没找到符合{conditions or '忌口与份数'}的菜单搭配。可以另选食堂、楼层或调整预算。"
+                        if order else "当前食堂的菜单中没有符合预算和偏好的早餐，请查看窗口供应。"
                         if meal == "breakfast" else "按当前预算和饮食偏好，这家食堂本餐开放的楼层里暂未找到同层的主食、蛋白质和蔬菜搭配。"),
             "alternate_canteen": alt,
             "items": [],
         }
     staple, protein, vegetable, _total = chosen
+    canteen = staple["canteen"]
+    items = [dish for dish in (staple, protein, vegetable) if dish is not None]
     notes = ["这份搭配之前出现过。"] if exhausted else []
     if order:
-        terms = [canteen, f"预算上限 {budget:g} 元" if budget is not None else "", "少油少辣优先（按菜名筛选）" if order.get("light") else "", *("避开"+w for w in order.get("avoid", []))]
-        if cuisine:
-            terms.insert(1, cuisine)
+        terms = [canteen, staple["floor"], f"预算上限 {budget:g} 元" if budget is not None else ""]
+        terms.extend(cuisines)
+        terms.extend(order.get("forms", []))
+        terms.extend("必选" + word for word in required)
+        terms.extend("避开" + word for word in order.get("avoid", []))
+        terms.extend(label for key, label in (("no_spicy", "不辣"), ("no_fried", "避开油炸"), ("light", "清淡优先"),
+                                               ("single", "单品")) if order.get(key))
+        terms.extend(style for style in order.get("prefer_styles", []) if style != "清淡" or not order.get("light"))
+        if order.get("vegetarian"):
+            terms.append("全素候选" if order["vegetarian"] == "vegan" else "素食候选")
         notes.append("本次条件：" + "、".join(filter(None, terms)) + "。")
-        if cuisine:
-            notes.append(f"主菜依据{cuisine_basis(protein, cuisine)}匹配{cuisine}。")
+        if searched_campus:
+            notes.append("档案食堂内没有合适搭配，本次匹配了其他校内食堂。")
+        if cuisines:
+            cuisine, basis = matched_cuisine(protein or staple, order)
+            notes.append(f"主菜依据{basis}匹配{cuisine}。")
+        liked = order.get("prefer_foods", [])
+        matched = [food for food in liked if any(food_matches(dish, food) for dish in items)]
+        missing = [food for food in liked if food not in matched]
+        if matched:
+            notes.append("搭配包含：" + "、".join(matched) + "。")
+        if missing:
+            notes.append("这份搭配未满足偏好：" + "、".join(missing) + "。")
+        if order.get("preferred_canteen") and canteen != order["preferred_canteen"]:
+            notes.append(f"这份搭配位于{canteen}，和偏好的{order['preferred_canteen']}不同。")
+        if order.get("preferred_floors") and staple["floor"] not in order["preferred_floors"]:
+            notes.append(f"这份搭配位于{staple['floor']}，楼层偏好未满足。")
+        if order.get("unverified"):
+            notes.append("菜谱无法核实：" + "、".join(order["unverified"]) + "。")
+        if any(order.get(key) for key in ("vegetarian", "no_spicy", "no_fried", "avoid")):
+            notes.append("请在窗口确认实际配料、底汤和做法。")
+        if order.get("parser_note"):
+            notes.append(order["parser_note"])
         if past_mains and len({combo_main(combo) for combo in combos}) == 1:
             notes.append("当前条件下只有一道符合条件的主菜，换一份会调整搭配。")
-        if meal != "breakfast" and not protein:
-            notes.append("按菜价上限无法配齐三类；这份预算内备选只有主食和蔬菜。")
+        if meal != "breakfast" and not protein and vegetable:
+            notes.append("当前条件下无法配齐三类；这份预算内备选只有主食和蔬菜。")
     if protein and (training or goal == "增肌"):
         notes.append(("今天有训练，" if training else "按增肌目标，") + "同等条件下优先选蛋白质估算较高的搭配。")
     if history:
@@ -431,7 +534,6 @@ def generate_plan(conn, user_id: int, day: str, meal: str, regenerate: bool, wit
         rationale = "优先换一种蛋白质来源" if protein["protein_kind"] and protein["protein_kind"] not in dinner_mode else "按预算和偏好保留可选搭配"
         notes.append(f"依据今天已记录的餐食，已有{kinds}类食物，本餐{rationale}。")
     note = "".join(notes)
-    items = [dish for dish in (staple, protein, vegetable) if dish is not None]
     floor = staple["floor"]
     forbidden = [row["name"] for row in dishes if row["name"] not in {item["name"] for item in items}]
     facts = {
